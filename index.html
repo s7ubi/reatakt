@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>ReaTakt Protokoll</title>
+<style>
+:root { --bg:#f4f5f6; --card:#fff; --ink:#14181b; --soft:#5a656e; --line:#dfe3e6; --red:#c21f2d; --on:#fff; color-scheme:light dark; }
+@media (prefers-color-scheme:dark) { :root { --bg:#0e1214; --card:#181e22; --ink:#eef1f3; --soft:#a3afb8; --line:#2c353b; --red:#ff6b73; --on:#14181b; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,Roboto,sans-serif; }
+main { max-width:640px; margin:0 auto; padding:20px 16px 120px; }
+h1 { font-size:24px; line-height:1.2; margin:0; }
+h2 { font-size:17px; margin:28px 0 8px; }
+.sub { color:var(--soft); margin:4px 0 0; }
+.facts { display:grid; grid-template-columns:1fr 1fr; gap:0 24px; margin:16px 0 0; }
+.facts div { display:flex; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--line); }
+.facts dt { color:var(--soft); } .facts dd { margin:0; font-weight:650; text-align:right; white-space:nowrap; }
+@media (max-width:480px) { .facts { grid-template-columns:1fr; } }
+table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+th { text-align:left; color:var(--soft); font-weight:500; font-size:14px; }
+td,th { padding:8px 10px 8px 0; border-bottom:1px solid var(--line); }
+td:nth-child(-n+2),th:nth-child(-n+2) { width:84px; white-space:nowrap; }
+tr.key td { font-weight:650; }
+label { display:block; margin:12px 0 4px; font-weight:600; font-size:15px; }
+input,textarea { width:100%; font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 12px; }
+textarea { min-height:96px; resize:vertical; }
+.hint { color:var(--soft); font-size:14px; }
+.bar { position:fixed; left:0; right:0; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:12px 16px calc(12px + env(safe-area-inset-bottom)); }
+.bar div { max-width:640px; margin:0 auto; display:flex; gap:10px; }
+button { flex:1; font:inherit; font-weight:650; min-height:48px; border-radius:12px; border:1px solid var(--red); background:transparent; color:var(--red); cursor:pointer; }
+button.main { background:var(--red); color:var(--on); }
+button:focus-visible,input:focus-visible,textarea:focus-visible { outline:3px solid var(--red); outline-offset:2px; }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main id="empty" hidden>
+  <h1>ReaTakt Protokoll</h1>
+  <p id="why">Hier ist noch kein Verlauf geöffnet.</p>
+  <p>Auf der Uhr: <strong>Verlauf</strong> öffnen, eine REA wählen, <strong>Exportieren</strong> tippen und den QR-Code mit der Handykamera scannen.</p>
+</main>
+<main id="report" hidden>
+  <h1>Reanimationsprotokoll</h1>
+  <p class="sub" id="when"></p>
+  <dl class="facts" id="facts"></dl>
+  <label for="ref">Einsatznummer</label>
+  <input id="ref" autocomplete="off" maxlength="60">
+  <label for="notes">Notizen</label>
+  <textarea id="notes" maxlength="2000"></textarea>
+  <p class="hint">Keine Patientennamen eintragen. Alles bleibt auf diesem Gerät, bis du das PDF teilst.</p>
+  <h2>Ablauf</h2>
+  <table><thead><tr><th>Uhrzeit</th><th>Minute</th><th>Ereignis</th></tr></thead><tbody id="rows"></tbody></table>
+  <h2>4 H &amp; HITS</h2>
+  <p id="causes"></p>
+  <p class="hint">Automatisch mit ReaTakt erfasst. Kein Medizinprodukt, ersetzt nicht die offizielle Dokumentation.</p>
+</main>
+<div class="bar" id="bar" hidden><div><button class="main" id="share">PDF teilen</button><button id="save">PDF speichern</button></div></div>
+
+<script>
+'use strict';
+// Reihenfolgen gehören zum Format, siehe core/Export.java und core/Session.java.
+const KINDS = ['START','SHOCK','NO_SHOCK','ADR','AMIO','IV','IO','TUBE','SGA','CAUSE','ROSC','REARREST','END'];
+const CAUSES = ['Hypoxie','Hypovolämie','Hypo-/Hyperkaliämie','Hypo-/Hyperthermie','Herzbeuteltamponade','Intoxikation','Thrombembolie','Spannungspneumothorax'];
+const DELTA = [4, 8, 12, 20];
+const $ = id => document.getElementById(id);
+
+function decode(digits) {
+  if (!/^(\d{3})+$/.test(digits)) throw new Error('Format');
+  let bits = '';
+  for (let i = 0; i < digits.length; i += 3) {
+    const v = +digits.slice(i, i + 3);
+    if (v > 511) throw new Error('Format');
+    bits += v.toString(2).padStart(9, '0');
+  }
+  let at = 0;
+  const take = n => {
+    if (at + n > bits.length) throw new Error('unvollständig');
+    const v = parseInt(bits.slice(at, at + n), 2);
+    at += n;
+    return v;
+  };
+  if (take(4) !== 1) throw new Error('Version');
+  const start = take(32), count = take(10), events = [{ kind: 'START', value: 0, at: 0 }];
+  let t = 0;
+  for (let i = 0; i < count; i++) {
+    const kind = KINDS[take(4)];
+    if (!kind) throw new Error('Format');
+    t += take(DELTA[take(2)]);
+    const value = kind === 'CAUSE' ? take(4) : kind === 'AMIO' ? take(10) : kind === 'END' ? take(1) : 0;
+    events.push({ kind, value, at: t });
+  }
+  let crc = 0xFFFF;
+  for (let i = 0; i < at; i++) {
+    const top = (crc >> 15 ^ +bits[i]) & 1;
+    crc = crc << 1 & 0xFFFF;
+    if (top) crc ^= 0x1021;
+  }
+  if (take(16) !== crc) throw new Error('Prüfsumme');
+  return { start, events };
+}
+
+const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+const wall = s => new Date(s * 1000).toLocaleTimeString('de-AT', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+function describe(log) {
+  const n = {}, done = CAUSES.map(() => false);
+  const rows = log.events.map(e => {
+    n[e.kind] = (n[e.kind] || 0) + 1;
+    let text;
+    switch (e.kind) {
+      case 'START': text = 'REA-Start'; break;
+      case 'SHOCK': text = 'Schock ' + n.SHOCK; break;
+      case 'NO_SHOCK': text = 'Rhythmusanalyse, kein Schock'; break;
+      case 'ADR': text = 'Adrenalin 1 mg (' + n.ADR + '. Gabe)'; break;
+      case 'AMIO': text = 'Amiodaron ' + e.value + ' mg'; break;
+      case 'IV': text = 'Zugang i.v.'; break;
+      case 'IO': text = 'Zugang i.o.'; break;
+      case 'TUBE': text = 'Intubation'; break;
+      case 'SGA': text = 'Supraglottische Atemwegshilfe'; break;
+      case 'CAUSE': done[e.value >> 1] = !!(e.value & 1); text = CAUSES[e.value >> 1] + (e.value & 1 ? ' abgeklärt' : ' wieder offen'); break;
+      case 'ROSC': text = 'ROSC'; break;
+      case 'REARREST': text = 'Re-Arrest'; break;
+      default: text = e.value ? 'Ende (automatisch)' : 'Ende';
+    }
+    return { time: wall(log.start + e.at), min: clock(e.at), text, key: ['SHOCK', 'ADR', 'AMIO', 'ROSC', 'REARREST'].includes(e.kind) };
+  });
+  const first = k => { const e = log.events.find(x => x.kind === k); return e ? clock(e.at) + ' min' : 'keiner'; };
+  const last = log.events[log.events.length - 1];
+  const adrFirst = first('ADR');
+  const amio = log.events.reduce((s, e) => s + (e.kind === 'AMIO' ? e.value : 0), 0);
+  const roscs = n.ROSC || 0, re = n.REARREST || 0;
+  const facts = [
+    ['Beginn', wall(log.start)], ['Ende', wall(log.start + last.at)],
+    ['Dauer gesamt', clock(last.at) + ' min'], ['Schocks', String(n.SHOCK || 0)],
+    ['Adrenalin gesamt', (n.ADR || 0) + ' mg'], ['Amiodaron gesamt', amio + ' mg'],
+    ['Erster Schock nach', first('SHOCK')], ['Erstes Adrenalin nach', adrFirst === 'keiner' ? 'keines' : adrFirst],
+    ['Erster ROSC nach', first('ROSC')], ['Status am Ende', roscs > re ? 'ROSC' : 'kein ROSC'],
+  ];
+  const day = new Date(log.start * 1000).toLocaleDateString('de-AT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  const names = v => CAUSES.filter((_, i) => done[i] === v).join(', ') || 'keine';
+  return { rows, facts, day, checked: names(true), open: names(false) };
+}
+
+// ---- PDF: A4, Helvetica, ohne Bibliothek und ohne Server ----
+const W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+const plain = { 'Ä':'A','Ö':'O','Ü':'U','ä':'a','ö':'o','ü':'u','ß':'b','é':'e','è':'e','á':'a','à':'a' };
+// Fettschrift läuft etwas breiter, 8 % Reserve genügen für den Umbruch.
+const width = (s, size, bold) => [...s].reduce((w, c) => w + (W[(plain[c] || c).charCodeAt(0) - 32] || 600), 0) * size / 1000 * (bold ? 1.08 : 1);
+const EXTRA = { '€':128,'„':132,'…':133,'‚':130,'‘':145,'’':146,'“':147,'”':148,'•':149,'–':150,'—':151 };
+
+function wrap(text, size, max) {
+  const out = [];
+  for (const para of text.split(/\r?\n/)) {
+    let line = '';
+    for (let word of para.split(' ')) {
+      while (width(word, size) > max) {
+        let k = word.length;
+        while (k > 1 && width(word.slice(0, k), size) > max) k--;
+        if (line) { out.push(line); line = ''; }
+        out.push(word.slice(0, k));
+        word = word.slice(k);
+      }
+      if (line && width(line + ' ' + word, size) > max) { out.push(line); line = word; }
+      else line = line ? line + ' ' + word : word;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function makePdf(d, ref, notes) {
+  const L = 56, R = 539, BOTTOM = 70, pages = [];
+  let ops, y;
+  const esc = s => [...s].map(c => {
+    const n = EXTRA[c] || c.codePointAt(0);
+    if (n < 32 || n > 255) return '?';
+    return n > 126 || '()\\'.includes(c) ? '\\' + n.toString(8).padStart(3, '0') : c;
+  }).join('');
+  const text = (s, x, size, bold, grey) => ops.push(`${grey ? '0.35 g' : '0 g'} BT /${bold ? 'B' : 'F'} ${size} Tf ${x} ${y.toFixed(1)} Td (${esc(s)}) Tj ET`);
+  const right = (s, x, size, bold) => text(s, +(x - width(s, size, bold)).toFixed(1), size, bold);
+  const line = (x1, x2, dy) => ops.push(`0.82 G 0.6 w ${x1} ${(y - dy).toFixed(1)} m ${x2} ${(y - dy).toFixed(1)} l S`);
+  const page = () => { ops = []; pages.push(ops); y = 780; };
+  const room = need => { if (y - need < BOTTOM) { page(); return true; } return false; };
+  const head = s => { room(60); y -= 28; text(s, L, 13, true); y -= 18; };
+  const para = s => { for (const l of wrap(s, 11, R - L)) { room(16); text(l, L, 11); y -= 15; } };
+  const cols = () => { text('Uhrzeit', L, 10, false, true); text('Minute', L + 74, 10, false, true); text('Ereignis', L + 140, 10, false, true); line(L, R, 5); y -= 19; };
+
+  page();
+  ops.push('0.76 0.12 0.18 rg 56 806 40 4 re f');
+  text('Reanimationsprotokoll', L, 20, true); y -= 20;
+  text(d.day, L, 11, false, true); y -= 26;
+  if (ref) { text('Einsatznummer', L, 11, false, true); text(ref, L + 100, 11, true); y -= 22; }
+  const mid = 310;
+  d.facts.forEach(([k, v], i) => {
+    const x = i % 2 ? mid : L, end = i % 2 ? R : mid - 24;
+    text(k, x, 11, false, true); right(v, end, 11, true); line(x, end, 6);
+    if (i % 2) y -= 21;
+  });
+  if (notes) { head('Notizen'); para(notes); }
+  head('4 H & HITS'); para('Abgeklärt: ' + d.checked); para('Nicht abgehakt: ' + d.open);
+  head('Ablauf'); cols();
+  for (const r of d.rows) {
+    if (room(16)) cols();
+    text(r.time, L, 11, r.key); text(r.min, L + 74, 11, r.key); text(r.text, L + 140, 11, r.key);
+    line(L, R, 5); y -= 17;
+  }
+  pages.forEach((p, i) => {
+    ops = p; y = 44;
+    text('ReaTakt. Kein Medizinprodukt, ersetzt nicht die offizielle Dokumentation.', L, 9, false, true);
+    text(`Seite ${i + 1} von ${pages.length}`, 481, 9, false, true);
+  });
+
+  const objs = ['<< /Type /Catalog /Pages 2 0 R /Lang (de-AT) >>',
+    `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `${6 + 2 * i} 0 R`).join(' ')}] >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+    '<< /Title (Reanimationsprotokoll) /Producer (ReaTakt) >>'];
+  for (const p of pages) {
+    const s = p.join('\n');
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F 3 0 R /B 4 0 R >> >> /Contents ${objs.length + 2} 0 R >>`);
+    objs.push(`<< /Length ${s.length} >>\nstream\n${s}\nendstream`);
+  }
+  let pdf = '%PDF-1.4\n';
+  const pos = objs.map((o, i) => { const p = pdf.length; pdf += `${i + 1} 0 obj\n${o}\nendobj\n`; return p; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + pos.map(p => String(p).padStart(10, '0') + ' 00000 n \n').join('');
+  return pdf + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Info 5 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
+// ---- Seite ----
+function load() {
+  let digits = location.hash.slice(1);
+  try {
+    // Verlauf aus der Adresszeile und damit aus dem Browserverlauf nehmen; Neuladen klappt trotzdem.
+    if (digits) { sessionStorage.setItem('log', digits); history.replaceState(null, '', location.pathname); }
+    else digits = sessionStorage.getItem('log') || '';
+  } catch (e) { /* Speicher gesperrt: Adresse bleibt, wie sie ist. */ }
+  $('empty').hidden = $('report').hidden = $('bar').hidden = true;
+  if (!digits) { $('empty').hidden = false; return; }
+  let log;
+  try { log = decode(digits); } catch (e) {
+    $('why').textContent = 'Der QR-Code wurde nicht vollständig gelesen (' + e.message + '). Bitte noch einmal scannen.';
+    $('empty').hidden = false;
+    return;
+  }
+  const d = describe(log);
+  const el = (tag, txt, cls) => { const n = document.createElement(tag); n.textContent = txt; if (cls) n.className = cls; return n; };
+  $('when').textContent = d.day;
+  $('facts').replaceChildren(...d.facts.map(([k, v]) => { const b = document.createElement('div'); b.append(el('dt', k), el('dd', v)); return b; }));
+  $('rows').replaceChildren(...d.rows.map(r => { const tr = el('tr', '', r.key ? 'key' : ''); tr.append(el('td', r.time), el('td', r.min), el('td', r.text)); return tr; }));
+  $('causes').textContent = 'Abgeklärt: ' + d.checked + '. Nicht abgehakt: ' + d.open + '.';
+  const file = () => {
+    const pdf = makePdf(d, $('ref').value.trim(), $('notes').value.trim());
+    const t = new Date(log.start * 1000), p = n => String(n).padStart(2, '0');
+    return new File([Uint8Array.from(pdf, c => c.charCodeAt(0))],
+      `REA_${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}_${p(t.getHours())}${p(t.getMinutes())}.pdf`, { type: 'application/pdf' });
+  };
+  $('save').onclick = () => {
+    const f = file(), a = document.createElement('a');
+    a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  };
+  const probe = new File([''], 'x.pdf', { type: 'application/pdf' });
+  $('share').hidden = !(navigator.canShare && navigator.canShare({ files: [probe] }));
+  if ($('share').hidden) $('save').className = 'main';
+  $('share').onclick = async () => {
+    try { await navigator.share({ files: [file()], title: 'Reanimationsprotokoll' }); }
+    catch (e) { if (e.name !== 'AbortError') $('save').click(); }
+  };
+  $('report').hidden = $('bar').hidden = false;
+}
+addEventListener('hashchange', () => { if (location.hash) load(); });
+load();
+</script>
+</body>
+</html>
